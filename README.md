@@ -41,6 +41,23 @@ Change A passes its tests. Change B passes its tests. Merge them, and something 
 | **Evidence bundle** | Download a ZIP with the JSON report, full logs, source diffs and a `REPRODUCE.md` with the exact commands. |
 | **Dashboard** | A local web UI with live counts, recent activity, investigation history and a clearly labeled sample repository. |
 
+### New in 2026.12
+
+| # | Feature | Where |
+| :--- | :--- | :--- |
+| 1 | **Overlap preview** before you run anything: files both branches change, and whether they edit the same region (risk high / medium / low). | Compare form, investigation page, `GET /api/repositories/{id}/overlap`, `python app.py overlap` |
+| 2 | **Command line for CI**: `python app.py check` runs one investigation without the server. Exit `1` on a confirmed conflict, `2` when inconclusive, `0` when everything passed. | [`cli`](app.py#L1081) |
+| 3 | **Pull-request summary** in Markdown, one click to copy. | "Copy PR summary", `GET /api/reports/{id}/markdown` |
+| 4 | **JUnit XML** so CI shows the result beside other suites. | `GET /api/reports/{id}/junit`, `check --junit` |
+| 5 | **Per-investigation timeout** (5–3600 s) instead of a fixed 300 s. | Compare form, `timeout_seconds` |
+| 6 | **Run durations** recorded for every role and shown in reports. | `duration_ms` on each run |
+| 7 | **Branch matrix**: pick 2–6 branches and queue an investigation for every pair. | "Scan several branches at once", `POST /api/repositories/{id}/matrix` |
+| 8 | **Reviewer notes and tags** kept with the evidence and included in the PR summary. | Investigation page, `PATCH /api/investigations/{id}` |
+| 9 | **Housekeeping**: delete an investigation with its runs and reports, or remove a repository (files on disk are never touched). | `DELETE /api/investigations/{id}`, `DELETE /api/repositories/{id}?force=1` |
+| 10 | **Full data export** as one JSON file for backup or analysis. | "Export data", `GET /api/export` |
+
+Also fixed: Python 3.13+ colours unittest output when it thinks a terminal is attached. The escape codes hid `FAILED (failures=…)` from the classifier, so a real conflict could be reported as an execution error. Output is now stripped of ANSI codes before it is stored and classified.
+
 ### A workflow you can follow
 
 **Select two branches → run each alone → run the merge → classify → export the proof**
@@ -49,12 +66,12 @@ Change A passes its tests. Change B passes its tests. Merge them, and something 
 
 | Engineering problem | Implementation | Inspect the code |
 | :--- | :--- | :--- |
-| A failing exit code is not proof of a broken test | Only assertion tracebacks, pytest `assert` failures or unittest's failure summary count as `test_failure`. Syntax, import and other errors are classified separately. | [`classify_failure`](app.py#L274) |
-| A merge conflict must never look like a confirmed bug | `summary.confirmed` requires tests to run in all three roles, A and B to pass, and the combined run to fail with a test failure and a log. | [`_confirmed`](app.py#L399) |
-| Runs must not leak state into each other | Every role gets a fresh `git clone --no-local --no-hardlinks`; remote-only commits are fetched into private refs and executed by SHA. | [`_clone`](app.py#L301), [`run_branch`](app.py#L322), [`run_combined`](app.py#L340) |
-| Long or stuck test suites | Commands run with a deadline and poll a cancel event, so timeouts and user cancellations end cleanly with their own status. | [`run_command`](app.py#L235) |
-| Investigations should not block the UI | A single daemon worker thread consumes a queue and persists progress after each role. | [`InvestigationWorker`](app.py#L530) |
-| Results need to be reproducible by someone else | The report, logs, diffs and reproduction steps are packed into one downloadable bundle. | [`evidence_bundle`](app.py#L53) |
+| A failing exit code is not proof of a broken test | Only assertion tracebacks, pytest `assert` failures or unittest's failure summary count as `test_failure`. Syntax, import and other errors are classified separately. | [`classify_failure`](app.py#L289) |
+| A merge conflict must never look like a confirmed bug | `summary.confirmed` requires tests to run in all three roles, A and B to pass, and the combined run to fail with a test failure and a log. | [`_confirmed`](app.py#L414) |
+| Runs must not leak state into each other | Every role gets a fresh `git clone --no-local --no-hardlinks`; remote-only commits are fetched into private refs and executed by SHA. | [`_clone`](app.py#L316), [`run_branch`](app.py#L337), [`run_combined`](app.py#L355) |
+| Long or stuck test suites | Commands run with a deadline and poll a cancel event, so timeouts and user cancellations end cleanly with their own status. | [`run_command`](app.py#L243) |
+| Investigations should not block the UI | A single daemon worker thread consumes a queue and persists progress after each role. | [`InvestigationWorker`](app.py#L546) |
+| Results need to be reproducible by someone else | The report, logs, diffs and reproduction steps are packed into one downloadable bundle. | [`evidence_bundle`](app.py#L55) |
 
 MergeProof does **not** include runtime AI reasoning. Git and test evidence stay deterministic; an AI layer could later propose hypotheses or targeted regression tests whose claims remain unverified until executed.
 
@@ -83,7 +100,7 @@ flowchart LR
 
 | Gate | Evidence |
 | :--- | :--- |
-| Regression suite | **20 tests passed** locally (`python -m unittest discover -s tests`) |
+| Regression suite | **28 tests passed** locally (`python -m unittest discover -s tests`) |
 | Linux rebuild | The [rebuild workflow](https://github.com/Lingu17/MergeProof/actions/workflows/rebuild.yml) builds the image on Ubuntu, runs the suite with `--network none` and no personal Git config, then checks `/api/health` on a running container. |
 | Sample investigation | Change A and Change B pass independently; the combined snapshot reproduces a failing assertion. The fixture is *meant* to fail inside its investigation, while the suite itself exits with `OK`. |
 
@@ -115,6 +132,20 @@ python app.py
 ```
 
 Open [http://localhost:8000](http://localhost:8000). The dashboard runs a real Python fixture analysis right away.
+
+### Command line
+
+```bash
+# Which files and regions do both branches touch?
+python app.py overlap --repo ../my-service --a feature/rates --b feature/discounts
+
+# Run the full investigation; exit 1 on a confirmed conflict (use it as a CI gate)
+python app.py check --repo ../my-service --a feature/rates --b feature/discounts \
+  --command "python -m pytest -q" --timeout 600 \
+  --markdown mergeproof.md --junit mergeproof.xml --json mergeproof.json
+```
+
+`python app.py` with no arguments (or `python app.py serve`) starts the dashboard as before.
 
 The server binds to `127.0.0.1` by default. Optional settings are documented in [`.env.example`](.env.example); the app reads environment variables, not `.env` files. In Bash: `cp .env.example .env`, then `set -a; . ./.env; set +a`. In PowerShell, set variables individually, for example `$env:MERGEPROOF_PORT = '8765'`.
 
@@ -190,7 +221,7 @@ MergeProof/
 
 **Lingraj Malipatil** · [GitHub @Lingu17](https://github.com/Lingu17) · [LinkedIn](https://www.linkedin.com/in/lingraj-malipatil-a2735a241/)
 
-Released under the [MIT License](LICENSE). For a technical walkthrough, start with [`classify_failure`](app.py#L274), [`_confirmed`](app.py#L399) and the [backend tests](tests/test_backend.py).
+Released under the [MIT License](LICENSE). For a technical walkthrough, start with [`classify_failure`](app.py#L289), [`_confirmed`](app.py#L414) and the [backend tests](tests/test_backend.py).
 
 ---
 

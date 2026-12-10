@@ -25,7 +25,9 @@ PORT = int(os.environ.get("MERGEPROOF_PORT", "8000"))
 BIND_HOST = os.environ.get("MERGEPROOF_BIND_HOST", "127.0.0.1")
 DEFAULT_COMMAND = "python -m unittest discover -v"
 SAMPLE_COMMAND = "Built-in sample checks (fixed)"
-API_VERSION = "2026.10.1"
+API_VERSION = "2026.12.1"
+DEFAULT_TIMEOUT = 300
+MAX_MATRIX_BRANCHES = 6
 INVESTIGATION_ROLES = ("independent_a", "independent_b", "combined")
 INVESTIGATION_STATUSES = ("created", "queued", "running", "completed", "failed", "cancelled", "interrupted")
 
@@ -213,11 +215,17 @@ def inspect_repository(repo: dict, branch_a=None, branch_b=None) -> dict:
     return info
 
 
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
 def _output(exc_or_out) -> str:
     value = exc_or_out or ""
     if isinstance(value, bytes):
-        return value.decode(errors="replace")
-    return str(value)
+        value = value.decode(errors="replace")
+    # Test runners colour their output when they think a terminal is attached
+    # (Python 3.13+ unittest, pytest with FORCE_COLOR). Escape codes would hide
+    # "FAILED (failures=" and "AssertionError" from the classifier.
+    return ANSI_ESCAPE.sub("", str(value))
 
 
 def _test_evidence(log: str) -> dict:
@@ -232,7 +240,14 @@ def _test_evidence(log: str) -> dict:
     return {"test_names": names, "test_count": count, "zero_tests": count == 0}
 
 
-def run_command(cwd: Path, command: str, timeout: int = 300, cancel_event=None) -> dict:
+def run_command(cwd: Path, command: str, timeout: int = DEFAULT_TIMEOUT, cancel_event=None) -> dict:
+    begin = time.monotonic()
+    result = _run_command(cwd, command, timeout, cancel_event)
+    result["duration_ms"] = int((time.monotonic() - begin) * 1000)
+    return result
+
+
+def _run_command(cwd: Path, command: str, timeout: int = DEFAULT_TIMEOUT, cancel_event=None) -> dict:
     started = now()
     try:
         args = [arg.strip('"') if len(arg) >= 2 and arg[0] == arg[-1] and arg[0] in "\"'" else arg
@@ -272,7 +287,7 @@ def run_command(cwd: Path, command: str, timeout: int = 300, cancel_event=None) 
 
 
 def classify_failure(log: str, command: str = "") -> str:
-    text = (log or "").lower()
+    text = ANSI_ESCAPE.sub("", log or "").lower()
     if "syntaxerror" in text or "indentationerror" in text:
         return "syntax_error"
     if any(token in text for token in ("modulenotfounderror", "importerror", "no module named", "command not found")):
@@ -319,7 +334,7 @@ class InvestigationCancelled(Exception):
     """Internal signal used to stop a queued execution without marking it failed."""
 
 
-def run_branch(source: Path, branch: str, command: str, commit_sha: str = None, cancel_event=None) -> dict:
+def run_branch(source: Path, branch: str, command: str, commit_sha: str = None, cancel_event=None, timeout: int = DEFAULT_TIMEOUT) -> dict:
     with tempfile.TemporaryDirectory(prefix="mergeproof-") as temporary:
         destination = Path(temporary) / "repo"
         try:
@@ -334,10 +349,10 @@ def run_branch(source: Path, branch: str, command: str, commit_sha: str = None, 
             git(destination, "clean", "-fdx")
         except (ValueError, OSError) as exc:
             return {"command": command, "status": "setup_error", "result_type": "execution_error", "exit_code": -1, "log": str(exc), "full_log": str(exc), "started_at": now(), "finished_at": now()}
-        return run_command(destination, command, cancel_event=cancel_event)
+        return run_command(destination, command, timeout=timeout, cancel_event=cancel_event)
 
 
-def run_combined(source: Path, branch_a: str, branch_b: str, base: str, command: str, sha_a: str = None, sha_b: str = None, cancel_event=None) -> dict:
+def run_combined(source: Path, branch_a: str, branch_b: str, base: str, command: str, sha_a: str = None, sha_b: str = None, cancel_event=None, timeout: int = DEFAULT_TIMEOUT) -> dict:
     with tempfile.TemporaryDirectory(prefix="mergeproof-") as temporary:
         destination = Path(temporary) / "repo"
         try:
@@ -358,7 +373,7 @@ def run_combined(source: Path, branch_a: str, branch_b: str, base: str, command:
                 return {"command": command, "status": status, "result_type": "merge_conflict" if conflict else "execution_error", "exit_code": merge.returncode, "log": ("Merge conflict before tests\n" if conflict else "Merge setup failed before tests\n") + log, "full_log": log, **_test_evidence(log), "started_at": now(), "finished_at": now()}
         except (ValueError, OSError) as exc:
             return {"command": command, "status": "setup_error", "result_type": "execution_error", "exit_code": -1, "log": str(exc), "full_log": str(exc), "started_at": now(), "finished_at": now()}
-        return run_command(destination, command, cancel_event=cancel_event)
+        return run_command(destination, command, timeout=timeout, cancel_event=cancel_event)
 
 
 def run_case(folder: str, test_file: str, cancel_event=None) -> dict:
@@ -469,6 +484,7 @@ def execute_investigation(handler, investigation, cancel_event=None):
         raise InvestigationCancelled()
     details = inspect_repository(repo, investigation["branch_a"], investigation["branch_b"])
     command = investigation["test_command"]
+    timeout = validate_timeout(investigation.get("timeout_seconds", DEFAULT_TIMEOUT))
     sample_repository = False
     if repo.get("sample"):
         if (investigation["branch_a"], investigation["branch_b"]) != ("change_a", "change_b"):
@@ -484,9 +500,9 @@ def execute_investigation(handler, investigation, cancel_event=None):
         refs = _sample_evidence()
     else:
         source = Path(repo["path"])
-        results = [("independent_a", lambda: run_branch(source, investigation["branch_a"], command, details["branch_a_sha"], cancel_event)),
-                   ("independent_b", lambda: run_branch(source, investigation["branch_b"], command, details["branch_b_sha"], cancel_event)),
-                   ("combined", lambda: run_combined(source, investigation["branch_a"], investigation["branch_b"], details["common_base"], command, details["branch_a_sha"], details["branch_b_sha"], cancel_event))]
+        results = [("independent_a", lambda: run_branch(source, investigation["branch_a"], command, details["branch_a_sha"], cancel_event, timeout)),
+                   ("independent_b", lambda: run_branch(source, investigation["branch_b"], command, details["branch_b_sha"], cancel_event, timeout)),
+                   ("combined", lambda: run_combined(source, investigation["branch_a"], investigation["branch_b"], details["common_base"], command, details["branch_a_sha"], details["branch_b_sha"], cancel_event, timeout))]
         refs = source_references(source, details["common_base"], investigation["branch_a"], investigation["branch_b"], details["branch_a_sha"], details["branch_b_sha"])
     execution_id = str(uuid.uuid4())
     store.update("investigations", investigation["id"], latest_execution_id=execution_id, run_ids=[], completed_roles=[], **_progress_fields(0, len(results), None))
@@ -513,7 +529,7 @@ def execute_investigation(handler, investigation, cancel_event=None):
     all_passed = bool(runs) and all(run.get("status") == "passed" for run in runs)
     report = {"id": str(uuid.uuid4()), "investigation_id": investigation["id"], "execution_id": execution_id, "run_ids": run_ids, "runs": runs,
               "repository": {"repository_id": repo["id"], "branch_a": details.get("branch_a"), "branch_b": details.get("branch_b"), "branch_a_sha": details.get("branch_a_sha"), "branch_b_sha": details.get("branch_b_sha"), "common_base": details.get("common_base")},
-              "environment": {"python": sys.version.split()[0], "platform": os.name, "execution": "clean detached snapshot; working tree cleaned", "global_git_config": "not modified"},
+              "environment": {"python": sys.version.split()[0], "platform": os.name, "execution": "clean detached snapshot; working tree cleaned", "global_git_config": "not modified", "timeout_seconds": timeout},
               # A non-confirmed run is not automatically a risk: setup and
               # execution errors, and an all-green run, provide no interaction
               # evidence.  Keep the risk count evidence-based.
@@ -718,6 +734,25 @@ class Handler(BaseHTTPRequestHandler):
                 report = self.store.find("reports", parts[2])
                 if not report: raise KeyError("report not found")
                 body = evidence_bundle(report); self.send_response(200); self.send_header("Content-Type", "application/zip"); self.send_header("Content-Disposition", 'attachment; filename="mergeproof-evidence.zip"'); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body); return
+            if len(parts) == 4 and parts[:2] == ["api", "repositories"] and parts[3] == "overlap":
+                repo = self.store.find("repositories", parts[2])
+                if not repo: raise KeyError("repository not found")
+                self.send_json(change_overlap(repo, query.get("branch_a", [None])[0], query.get("branch_b", [None])[0])); return
+            if len(parts) == 4 and parts[:2] == ["api", "reports"] and parts[3] in ("markdown", "junit"):
+                report = self.store.find("reports", parts[2])
+                if not report: raise KeyError("report not found")
+                investigation = self.store.find("investigations", report.get("investigation_id")) or {}
+                if parts[3] == "markdown":
+                    body = report_markdown(report, investigation).encode(); ctype, name = "text/markdown; charset=utf-8", "mergeproof-report.md"
+                else:
+                    body = report_junit(report, investigation).encode(); ctype, name = "application/xml", "mergeproof-junit.xml"
+                self.send_response(200); self.send_header("Content-Type", ctype)
+                if query.get("download") == ["1"]: self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+                self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body); return
+            if parsed.path == "/api/export":
+                with self.store.lock:
+                    body = json.dumps({"exported_at": now(), "api_version": API_VERSION, **self.store.data}, indent=2).encode()
+                self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Disposition", 'attachment; filename="mergeproof-export.json"'); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body); return
             if parsed.path in ("/", "/index.html"):
                 body = (ROOT / "web" / "index.html").read_bytes(); self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body); return
             self.send_json({"error": "Not found"}, 404)
@@ -748,7 +783,12 @@ class Handler(BaseHTTPRequestHandler):
                 requested_command = payload.get("test_command", DEFAULT_COMMAND)
                 if repo.get("sample"):
                     requested_command = SAMPLE_COMMAND
-                item = {"id": str(uuid.uuid4()), "repository_id": repo["id"], "branch_a": payload["branch_a"], "branch_b": payload["branch_b"], "test_command": requested_command, "status": "created", "created_at": now(), **_progress_fields(0, len(INVESTIGATION_ROLES), None)}; self.store.save("investigations", item); self.send_json(item, 201); return
+                item = {"id": str(uuid.uuid4()), "repository_id": repo["id"], "branch_a": payload["branch_a"], "branch_b": payload["branch_b"], "test_command": requested_command,
+                        "timeout_seconds": validate_timeout(payload.get("timeout_seconds", DEFAULT_TIMEOUT)), **validate_annotations(payload, partial=False),
+                        "status": "created", "created_at": now(), **_progress_fields(0, len(INVESTIGATION_ROLES), None)}; self.store.save("investigations", item); self.send_json(item, 201); return
+            if len(parts) == 4 and parts[:2] == ["api", "repositories"] and parts[3] == "matrix":
+                created = create_matrix(self.store, self.get_worker(), parts[2], payload)
+                self.send_json({"created": created, "count": len(created)}, 201); return
             if len(parts) == 4 and parts[:2] == ["api", "investigations"] and parts[3] == "start":
                 investigation = self.store.find("investigations", parts[2])
                 if not investigation: raise KeyError("investigation not found")
@@ -776,10 +816,315 @@ class Handler(BaseHTTPRequestHandler):
             # actionable for the UI.
             self.send_json({"error": f"analysis failed: {exc}"}, 500)
 
+    def do_PATCH(self):  # noqa: N802
+        parts = [p for p in urlparse(self.path).path.split("/") if p]
+        try:
+            if len(parts) == 3 and parts[:2] == ["api", "investigations"]:
+                if not self.store.find("investigations", parts[2]): raise KeyError("investigation not found")
+                changes = validate_annotations(self.body(), partial=True)
+                self.send_json(_copy_json(self.store.update("investigations", parts[2], **changes, updated_at=now()))); return
+            self.send_json({"error": "Not found"}, 404)
+        except KeyError as exc: self.send_json({"error": str(exc).strip("'")}, 404)
+        except (ValueError, json.JSONDecodeError) as exc: self.send_json({"error": str(exc)}, 400)
+
+    def do_DELETE(self):  # noqa: N802
+        parsed = urlparse(self.path); parts = [p for p in parsed.path.split("/") if p]; query = parse_qs(parsed.query)
+        try:
+            if len(parts) == 3 and parts[:2] == ["api", "investigations"]:
+                self.send_json(delete_investigation(self.store, parts[2])); return
+            if len(parts) == 3 and parts[:2] == ["api", "repositories"]:
+                force = query.get("force", [""])[0].lower() in ("1", "true", "yes")
+                self.send_json(delete_repository(self.store, parts[2], force)); return
+            self.send_json({"error": "Not found"}, 404)
+        except KeyError as exc: self.send_json({"error": str(exc).strip("'")}, 404)
+        except RuntimeError as exc: self.send_json({"error": str(exc)}, 409)
+        except ValueError as exc: self.send_json({"error": str(exc)}, 400)
+
     def log_message(self, *_args): pass
 
 
-if __name__ == "__main__":
+
+# --------------------------------------------------------------------------
+# Day-to-day features: timeouts, annotations, overlap preview, exports,
+# housekeeping, branch matrix and a command line for CI.
+# --------------------------------------------------------------------------
+def validate_timeout(value) -> int:
+    if isinstance(value, bool):
+        raise ValueError("timeout_seconds must be a whole number between 5 and 3600")
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError):
+        raise ValueError("timeout_seconds must be a whole number between 5 and 3600") from None
+    if not 5 <= seconds <= 3600 or (isinstance(value, float) and not value.is_integer()):
+        raise ValueError("timeout_seconds must be a whole number between 5 and 3600")
+    return seconds
+
+
+def validate_annotations(payload: dict, partial: bool) -> dict:
+    """Notes and tags a reviewer keeps on an investigation."""
+    out = {}
+    if "notes" in payload or not partial:
+        notes = payload.get("notes", "")
+        if not isinstance(notes, str) or len(notes) > 5000:
+            raise ValueError("notes must be text of at most 5000 characters")
+        out["notes"] = notes
+    if "tags" in payload or not partial:
+        tags = payload.get("tags", [])
+        if not isinstance(tags, list) or len(tags) > 10 or not all(isinstance(t, str) and 0 < len(t.strip()) <= 32 for t in tags):
+            raise ValueError("tags must be a list of at most 10 short labels")
+        out["tags"] = list(dict.fromkeys(t.strip().lower() for t in tags))
+    if partial and not out:
+        raise ValueError("nothing to update: send notes and/or tags")
+    return out
+
+
+HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? ")
+
+
+def _hunks(source: Path, base: str, ref: str, name: str):
+    """Line ranges (in the base file) touched by one side's diff."""
+    ranges = []
+    for line in git(source, "diff", "-U0", f"{base}..{ref}", "--", name, check=False).stdout.splitlines():
+        match = HUNK.match(line)
+        if match:
+            start, count = int(match.group(1)), int(match.group(2) if match.group(2) is not None else 1)
+            ranges.append((start, start + max(count, 1) - 1))
+    return ranges
+
+
+def _ranges_touch(left, right, slack: int = 3) -> bool:
+    return any(a0 - slack <= b1 and b0 - slack <= a1 for a0, a1 in left for b0, b1 in right)
+
+
+def change_overlap(repo: dict, branch_a, branch_b) -> dict:
+    """Pre-run risk preview: which files and regions both changes touch."""
+    if not branch_a or not branch_b:
+        raise ValueError("branch_a and branch_b are required")
+    details = inspect_repository(repo, branch_a, branch_b)
+    if repo.get("sample") or details.get("common_base") == "sample-base":
+        return {"branch_a": branch_a, "branch_b": branch_b, "sample": True, "risk": "high",
+                "shared_files": [{"file": "service.py", "overlapping_regions": True}], "only_a": ["test_change_a.py"],
+                "only_b": ["test_change_b.py"], "summary": "Both changes edit service.py next to each other (fixed sample)."}
+    source = Path(details["path"])
+    base, sha_a, sha_b = details["common_base"], details["branch_a_sha"], details["branch_b_sha"]
+    files_a = set(git(source, "diff", "--name-only", f"{base}..{sha_a}").stdout.split("\n")) - {""}
+    files_b = set(git(source, "diff", "--name-only", f"{base}..{sha_b}").stdout.split("\n")) - {""}
+    shared = []
+    for name in sorted(files_a & files_b):
+        shared.append({"file": name, "overlapping_regions": _ranges_touch(_hunks(source, base, sha_a, name), _hunks(source, base, sha_b, name))})
+    risk = "high" if any(f["overlapping_regions"] for f in shared) else "medium" if shared else "low"
+    summary = {"high": "Both changes edit the same region of at least one file.",
+               "medium": "Both changes edit the same files, in different regions.",
+               "low": "The changes touch different files; interactions can still happen through shared behaviour."}[risk]
+    return {"branch_a": branch_a, "branch_b": branch_b, "common_base": base, "risk": risk, "shared_files": shared,
+            "only_a": sorted(files_a - files_b), "only_b": sorted(files_b - files_a), "summary": summary}
+
+
+def _classification(report: dict) -> str:
+    findings = report.get("findings") or [{}]
+    return findings[0].get("classification", "Evidence result")
+
+
+def report_markdown(report: dict, investigation: dict | None = None) -> str:
+    """A pull-request-ready summary of one report."""
+    investigation = investigation or {}
+    repo = report.get("repository", {})
+    short = lambda v: f"`{str(v)[:12]}`" if v else "`-`"
+    finding = (report.get("findings") or [{}])[0]
+    lines = [f"## MergeProof: {_classification(report)}", "",
+             f"**Branches:** `{repo.get('branch_a') or investigation.get('branch_a')}` {short(repo.get('branch_a_sha'))} + "
+             f"`{repo.get('branch_b') or investigation.get('branch_b')}` {short(repo.get('branch_b_sha'))} · base {short(repo.get('common_base'))}",
+             f"**Command:** `{investigation.get('test_command') or (report.get('runs') or [{}])[0].get('command', '')}`", "",
+             "| Run | Outcome | Tests | Exit code | Duration |", "|---|---|---:|---:|---:|"]
+    for run in report.get("runs", []):
+        dur = f"{run['duration_ms'] / 1000:.2f}s" if run.get("duration_ms") is not None else "-"
+        outcome = run.get("result_type") if run.get("status") != "passed" else "passed"
+        lines.append(f"| {ROLE_LABELS.get(run.get('role'), run.get('role'))} | {outcome} | {run.get('test_count', 0)} | {run.get('exit_code', '')} | {dur} |")
+    lines += ["", finding.get("explanation", "")]
+    combined = next((r for r in report.get("runs", []) if r.get("role") == "combined"), None)
+    if combined and combined.get("status") != "passed":
+        tail = "\n".join((combined.get("full_log") or "").splitlines()[-40:])
+        lines += ["", "<details><summary>Combined run log (last 40 lines)</summary>", "", "```text", tail, "```", "", "</details>"]
+    if investigation.get("notes"):
+        lines += ["", f"**Reviewer notes:** {investigation['notes']}"]
+    lines += ["", f"_Generated {report.get('generated_at', '')} · report `{report.get('id', '')}`_", ""]
+    return "\n".join(lines)
+
+
+ROLE_LABELS = {"independent_a": "Change A", "independent_b": "Change B", "combined": "Combined"}
+
+
+def report_junit(report: dict, investigation: dict | None = None) -> str:
+    """JUnit XML so CI systems can show the result next to other test suites."""
+    from xml.etree import ElementTree as ET
+
+    runs = report.get("runs", [])
+    confirmed = bool(report.get("summary", {}).get("confirmed"))
+    suite = ET.Element("testsuite", name="mergeproof", timestamp=str(report.get("generated_at", "")))
+    failures = errors = 0
+    for run in runs:
+        case = ET.SubElement(suite, "testcase", classname=f"mergeproof.{run.get('role')}",
+                             name=f"{ROLE_LABELS.get(run.get('role'), run.get('role'))} test command",
+                             time=f"{(run.get('duration_ms') or 0) / 1000:.3f}")
+        expected_fail = run.get("role") == "combined" and confirmed
+        if run.get("status") != "passed" and not expected_fail:
+            if run.get("result_type") == "test_failure":
+                failures += 1
+                ET.SubElement(case, "failure", message=str(run.get("result_type"))).text = run.get("full_log", "")[-8000:]
+            else:
+                errors += 1
+                ET.SubElement(case, "error", message=str(run.get("result_type") or run.get("status"))).text = run.get("full_log", "")[-8000:]
+        ET.SubElement(case, "system-out").text = run.get("full_log", "")[-8000:]
+    interaction = ET.SubElement(suite, "testcase", classname="mergeproof", name="no merge interaction between the two changes")
+    if confirmed:
+        failures += 1
+        ET.SubElement(interaction, "failure", message="Confirmed Conflict").text = (report.get("findings") or [{}])[0].get("explanation", "")
+    suite.set("tests", str(len(runs) + 1))
+    suite.set("failures", str(failures))
+    suite.set("errors", str(errors))
+    return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(suite, encoding="unicode") + "\n"
+
+
+def delete_investigation(store, investigation_id: str) -> dict:
+    with store.lock:
+        investigation = store.find("investigations", investigation_id)
+        if not investigation:
+            raise KeyError("investigation not found")
+        if investigation.get("status") in ("queued", "running"):
+            raise RuntimeError("cancel the investigation before deleting it")
+        runs = [r for r in store.data["test_runs"] if r.get("investigation_id") == investigation_id]
+        reports = [r for r in store.data["reports"] if r.get("investigation_id") == investigation_id]
+        store.data["investigations"] = [i for i in store.data["investigations"] if i["id"] != investigation_id]
+        store.data["test_runs"] = [r for r in store.data["test_runs"] if r.get("investigation_id") != investigation_id]
+        store.data["reports"] = [r for r in store.data["reports"] if r.get("investigation_id") != investigation_id]
+        store._write()
+    return {"deleted": investigation_id, "test_runs": len(runs), "reports": len(reports)}
+
+
+def delete_repository(store, repository_id: str, force: bool = False) -> dict:
+    with store.lock:
+        repo = store.find("repositories", repository_id)
+        if not repo:
+            raise KeyError("repository not found")
+        if repo.get("sample"):
+            raise ValueError("the sample repository cannot be removed")
+        linked = [i for i in store.data["investigations"] if i.get("repository_id") == repository_id]
+        if linked and not force:
+            raise RuntimeError(f"repository has {len(linked)} investigation(s); delete them first or pass force=1")
+        if any(i.get("status") in ("queued", "running") for i in linked):
+            raise RuntimeError("repository has a running investigation")
+        for item in linked:
+            delete_investigation(store, item["id"])
+        store.data["repositories"] = [r for r in store.data["repositories"] if r["id"] != repository_id]
+        store._write()
+    return {"deleted": repository_id, "investigations": len(linked)}
+
+
+def create_matrix(store, worker, repository_id: str, payload: dict) -> list:
+    """Queue an investigation for every pair of the selected branches."""
+    from itertools import combinations
+
+    repo = store.find("repositories", repository_id)
+    if not repo:
+        raise KeyError("repository not found")
+    branches = payload.get("branches")
+    if not isinstance(branches, list) or not all(isinstance(b, str) and b.strip() for b in branches):
+        raise ValueError("branches must be a list of branch names")
+    branches = list(dict.fromkeys(branches))
+    if not 2 <= len(branches) <= MAX_MATRIX_BRANCHES:
+        raise ValueError(f"choose between 2 and {MAX_MATRIX_BRANCHES} different branches")
+    info = validate_repository(repo["path"])
+    unknown = [b for b in branches if b not in info["branches"]]
+    if unknown:
+        raise ValueError(f"unknown branch: {', '.join(unknown)}")
+    command = SAMPLE_COMMAND if repo.get("sample") else payload.get("test_command", DEFAULT_COMMAND)
+    if not isinstance(command, str) or not command.strip():
+        raise ValueError("test_command must be a non-empty string")
+    timeout = validate_timeout(payload.get("timeout_seconds", DEFAULT_TIMEOUT))
+    created = []
+    for a, b in combinations(branches, 2):
+        item = {"id": str(uuid.uuid4()), "repository_id": repo["id"], "branch_a": a, "branch_b": b, "test_command": command,
+                "timeout_seconds": timeout, "notes": "", "tags": ["matrix"], "status": "created", "created_at": now(),
+                **_progress_fields(0, len(INVESTIGATION_ROLES), None)}
+        store.save("investigations", item)
+        created.append(item)
+    if payload.get("start", True):
+        created = [worker.submit(item["id"]) for item in created]
+    return created
+
+
+def check_branches(path: str, branch_a: str, branch_b: str, command: str = DEFAULT_COMMAND, timeout: int = DEFAULT_TIMEOUT) -> dict:
+    """Run one investigation synchronously, without the server or the store."""
+    location = Path(path).expanduser().resolve()
+    if location == (ROOT / "demo_repo").resolve():
+        raise ValueError("the bundled sample is not a Git repository; point --repo at a Git checkout")
+    repo = {"id": "cli", "path": str(location)}
+    details = inspect_repository(repo, branch_a, branch_b)
+    timeout = validate_timeout(timeout)
+    runs = []
+    for role, action in (("independent_a", lambda: run_branch(location, branch_a, command, details["branch_a_sha"], None, timeout)),
+                         ("independent_b", lambda: run_branch(location, branch_b, command, details["branch_b_sha"], None, timeout)),
+                         ("combined", lambda: run_combined(location, branch_a, branch_b, details["common_base"], command, details["branch_a_sha"], details["branch_b_sha"], None, timeout))):
+        print(f"  running {ROLE_LABELS[role]}...", file=sys.stderr, flush=True)
+        runs.append({**action(), "role": role})
+    confirmed = _confirmed(runs)
+    all_passed = all(r.get("status") == "passed" for r in runs)
+    refs = source_references(location, details["common_base"], branch_a, branch_b, details["branch_a_sha"], details["branch_b_sha"])
+    return {"id": str(uuid.uuid4()), "runs": runs,
+            "repository": {"path": str(location), "branch_a": branch_a, "branch_b": branch_b, "branch_a_sha": details["branch_a_sha"],
+                           "branch_b_sha": details["branch_b_sha"], "common_base": details["common_base"]},
+            "environment": {"python": sys.version.split()[0], "platform": os.name, "timeout_seconds": timeout},
+            "summary": {"confirmed": int(confirmed), "likely_risks": 0, "suggestions": 0 if confirmed or all_passed else 1},
+            "findings": report_findings(confirmed, refs, runs), "generated_at": now()}
+
+
+def cli(argv=None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="mergeproof", description="Evidence-first merge investigations.")
+    sub = parser.add_subparsers(dest="cmd")
+    sub.add_parser("serve", help="run the dashboard (default)")
+    check = sub.add_parser("check", help="investigate two branches and exit 1 on a confirmed conflict")
+    overlap = sub.add_parser("overlap", help="show files and regions both branches change")
+    for p in (check, overlap):
+        p.add_argument("--repo", required=True, help="path to a local Git checkout")
+        p.add_argument("--a", required=True, dest="branch_a", help="first branch")
+        p.add_argument("--b", required=True, dest="branch_b", help="second branch")
+    check.add_argument("--command", default=DEFAULT_COMMAND, help=f"test command (default: {DEFAULT_COMMAND})")
+    check.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="seconds per run (5-3600)")
+    check.add_argument("--json", help="write the full report to this file")
+    check.add_argument("--markdown", help="write a pull-request summary to this file")
+    check.add_argument("--junit", help="write JUnit XML to this file")
+    args = parser.parse_args(argv)
+    if args.cmd in (None, "serve"):
+        serve()
+        return 0
+    try:
+        if args.cmd == "overlap":
+            result = change_overlap({"id": "cli", "path": args.repo}, args.branch_a, args.branch_b)
+            print(f"risk: {result['risk']} - {result['summary']}")
+            for f in result["shared_files"]:
+                print(f"  both  {f['file']}{'  (same region)' if f['overlapping_regions'] else ''}")
+            print(f"  only {args.branch_a}: {len(result['only_a'])} file(s); only {args.branch_b}: {len(result['only_b'])} file(s)")
+            return 0
+        report = check_branches(args.repo, args.branch_a, args.branch_b, args.command, args.timeout)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    for run in report["runs"]:
+        print(f"{ROLE_LABELS[run['role']]:<9} {run['status']:<15} {run.get('result_type', ''):<16} tests={run.get('test_count', 0)}  {run.get('duration_ms', 0) / 1000:.2f}s")
+    print(f"result: {_classification(report)}")
+    for target, text in ((args.json, lambda: json.dumps(report, indent=2)), (args.markdown, lambda: report_markdown(report, {"test_command": args.command})),
+                         (args.junit, lambda: report_junit(report))):
+        if target:
+            Path(target).write_text(text(), encoding="utf-8")
+            print(f"wrote {target}")
+    if report["summary"]["confirmed"]:
+        return 1
+    return 0 if all(r.get("status") == "passed" for r in report["runs"]) else 2
+
+
+def serve():
     server = ThreadingHTTPServer((BIND_HOST, PORT), Handler); print(f"MergeProof running at http://{BIND_HOST}:{PORT}")
     try: server.serve_forever()
     except KeyboardInterrupt: pass
@@ -787,3 +1132,7 @@ if __name__ == "__main__":
         server.server_close()
         if Handler.worker is not None:
             Handler.worker.shutdown()
+
+
+if __name__ == "__main__":
+    raise SystemExit(cli())
