@@ -1,5 +1,6 @@
 import http.client
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -108,6 +109,13 @@ class FeatureTests(unittest.TestCase):
         coloured = "\x1b[31mAssertionError\x1b[0m: \x1b[35m6 != 3\x1b[0m\nRan 2 tests\n\x1b[1;31mFAILED\x1b[0m (\x1b[1;31mfailures=1\x1b[0m)"
         self.assertEqual(classify_failure(coloured), "test_failure")
         self.assertEqual(_output(coloured.encode()), "AssertionError: 6 != 3\nRan 2 tests\nFAILED (failures=1)")
+
+    def test_a_run_without_tests_is_not_a_pass(self):
+        empty = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, empty, ignore_errors=True)
+        run = run_command(empty, f"{PY} -c \"print('Ran 0 tests in 0.000s'); print('OK')\"")
+        self.assertEqual((run["status"], run["result_type"], run["zero_tests"]), ("no_tests", "no_tests", True))
+        self.assertEqual(run_command(empty, f"{PY} -c \"print('built')\"")["status"], "passed")
 
     def test_validation_helpers(self):
         self.assertEqual(validate_timeout("120"), 120)

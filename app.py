@@ -228,6 +228,9 @@ def _output(exc_or_out) -> str:
     return ANSI_ESCAPE.sub("", str(value))
 
 
+NO_TESTS_RAN = re.compile(r"\bRan 0 tests\b|\bno tests ran\b|\bcollected 0 items\b", re.I)
+
+
 def _test_evidence(log: str) -> dict:
     names = sorted(set(re.findall(r"(?:^|\s)(test_[A-Za-z0-9_]+)(?:\s|$)", log or "")))
     match = re.search(r"Ran\s+(\d+)\s+tests?", log or "", re.I)
@@ -277,6 +280,9 @@ def _run_command(cwd: Path, command: str, timeout: int = DEFAULT_TIMEOUT, cancel
         log = (_output(stdout) + _output(stderr)).strip()
         status = "passed" if process.returncode == 0 else "failed"
         result_type = "passed" if process.returncode == 0 else classify_failure(log, command)
+        if process.returncode == 0 and NO_TESTS_RAN.search(ANSI_ESCAPE.sub("", log)):
+            # Python 3.11 unittest exits 0 after "Ran 0 tests"; a run without tests is not evidence.
+            status = result_type = "no_tests"
         return {"command": command, "status": status, "result_type": result_type, "exit_code": process.returncode, "output": log, "log": log, "full_log": log, **_test_evidence(log), "started_at": started, "finished_at": now()}
     except FileNotFoundError as exc:
         log = f"Command not found: {args[0] if 'args' in locals() and args else command} ({exc})"
